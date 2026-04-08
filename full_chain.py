@@ -1,68 +1,31 @@
-import os
+from langchain.chains import ConversationalRetrievalChain
+from langchain.memory import ConversationBufferMemory
 
-from dotenv import load_dotenv
-from langchain.memory import ChatMessageHistory
-from langchain_core.prompts import ChatPromptTemplate
+def create_full_chain(retriever, llm, chat_memory):
+    # 赢时胜对账专属提示词
+    CUSTOM_PROMPT = """
+你是赢时胜估值系统资管托管对账专家，专业处理金融产品估值对账差错排查。
+请严格基于提供的知识库回答，禁止编造内容。
+回答必须包含：业务类型、差异指标、原因、排查步骤。
 
-from basic_chain import get_model
-from filter import ensemble_retriever_from_docs
-from local_loader import load_txt_files
-from memory import create_memory_chain
-from rag_chain import make_rag_chain
-
-
-def create_full_chain(retriever, openai_api_key=None, chat_memory=ChatMessageHistory()):
-    model = get_model("ChatGPT", openai_api_key=openai_api_key)
-    system_prompt = """You are a helpful AI assistant for busy professionals trying to improve their health.
-    Use the following context and the users' chat history to help the user:
-    If you don't know the answer, just say that you don't know. 
-    
-    Context: {context}
-    
-    Question: """
-
-    prompt = ChatPromptTemplate.from_messages(
-        [
-            ("system", system_prompt),
-            ("human", "{question}"),
-        ]
+上下文：{context}
+历史对话：{chat_history}
+用户问题：{question}
+回答：
+"""
+    memory = ConversationBufferMemory(
+        memory_key="chat_history",
+        chat_memory=chat_memory,
+        return_messages=True,
+        output_key="answer"
     )
-
-    rag_chain = make_rag_chain(model, retriever, rag_prompt=prompt)
-    chain = create_memory_chain(model, rag_chain, chat_memory)
-    return chain
-
-
-def ask_question(chain, query):
-    response = chain.invoke(
-        {"question": query},
-        config={"configurable": {"session_id": "foo"}}
+    qa_chain = ConversationalRetrievalChain.from_llm(
+        llm=llm,
+        retriever=retriever,
+        memory=memory,
+        combine_docs_chain_kwargs={"prompt": CUSTOM_PROMPT}
     )
-    return response
+    return qa_chain
 
-
-def main():
-    load_dotenv()
-
-    from rich.console import Console
-    from rich.markdown import Markdown
-    console = Console()
-
-    docs = load_txt_files()
-    ensemble_retriever = ensemble_retriever_from_docs(docs)
-    chain = create_full_chain(ensemble_retriever)
-
-    queries = [
-        "Generate a grocery list for my family meal plan for the next week(following 7 days). Prefer local, in-season ingredients."
-        "Create a list of estimated calorie counts and grams of carbohydrates for each meal."
-    ]
-
-    for query in queries:
-        response = ask_question(chain, query)
-        console.print(Markdown(response.content))
-
-
-if __name__ == '__main__':
-    # this is to quiet parallel tokenizers warning.
-    os.environ["TOKENIZERS_PARALLELISM"] = "false"
-    main()
+def ask_question(chain, question):
+    return chain.invoke({"question": question})

@@ -1,96 +1,128 @@
 import streamlit as st
-from langchain_community.chat_message_histories import StreamlitChatMessageHistory
-from langchain_community.embeddings import OpenAIEmbeddings
+import requests
+import os
+import json
 
-from ensemble import ensemble_retriever_from_docs
-from full_chain import create_full_chain, ask_question
-from local_loader import load_txt_files
+# 页面配置
+st.set_page_config(page_title="赢时胜估值对账差错排查知识库", page_icon="📊")
+st.title("📊 赢时胜估值对账差错排查知识库")
 
-st.set_page_config(page_title="LangChain & Streamlit RAG")
-st.title("LangChain & Streamlit RAG")
+# ollama 本地服务地址
+OLLAMA_BASE_URL = "http://localhost:11434"
+EMBED_MODEL = "nomic-embed-text:latest"
+LLM_MODEL = "qwen:7b"
 
+# 加载本地对账文档
+def load_docs(data_dir="./data"):
+    docs = []
+    if not os.path.exists(data_dir):
+        os.makedirs(data_dir)
+        return docs
+    for file in os.listdir(data_dir):
+        file_path = os.path.join(data_dir, file)
+        if file.endswith(".txt"):
+            with open(file_path, "r", encoding="utf-8") as f:
+                docs.append(f.read())
+    return docs
 
-def show_ui(qa, prompt_to_user="How may I help you?"):
-    if "messages" not in st.session_state.keys():
-        st.session_state.messages = [{"role": "assistant", "content": prompt_to_user}]
+# 调用 ollama 原生嵌入 API
+def get_embedding(text):
+    response = requests.post(
+        f"{OLLAMA_BASE_URL}/api/embeddings",
+        json={"model": EMBED_MODEL, "input": text},
+        timeout=30
+    )
+    response.raise_for_status()
+    return response.json()["embedding"]
 
-    # Display chat messages
-    for message in st.session_state.messages:
-        with st.chat_message(message["role"]):
-            st.write(message["content"])
+# 余弦相似度计算（检索用）
+def cosine_similarity(a, b):
+    dot_product = sum(x * y for x, y in zip(a, b))
+    norm_a = sum(x ** 2 for x in a) ** 0.5
+    norm_b = sum(x ** 2 for x in b) ** 0.5
+    return dot_product / (norm_a * norm_b) if norm_a * norm_b != 0 else 0
 
-    # User-provided prompt
-    if prompt := st.chat_input():
-        st.session_state.messages.append({"role": "user", "content": prompt})
-        with st.chat_message("user"):
-            st.write(prompt)
+# 初始化知识库（缓存）
+@st.cache_resource(show_spinner="正在加载对账知识库...")
+def init_knowledge_base():
+    raw_docs = load_docs()
+    if not raw_docs:
+        st.warning("⚠️ data 文件夹暂无对账资料，请上传 .txt 格式文档后再提问！")
+        return [], []
+    
+    # 中文分块（简单分块，无 langchain 依赖）
+    chunks = []
+    for doc in raw_docs:
+        # 按句号分块，每块最大 500 字
+        sentences = doc.split("。")
+        current_chunk = ""
+        for sent in sentences:
+            if len(current_chunk) + len(sent) < 500:
+                current_chunk += sent + "。"
+            else:
+                chunks.append(current_chunk)
+                current_chunk = sent + "。"
+        if current_chunk:
+            chunks.append(current_chunk)
+    
+    # 计算每个块的嵌入向量
+    embeddings = []
+    for chunk in chunks:
+        emb = get_embedding(chunk)
+        embeddings.append(emb)
+    
+    return chunks, embeddings
 
-    # Generate a new response if last message is not from assistant
-    if st.session_state.messages[-1]["role"] != "assistant":
-        with st.chat_message("assistant"):
-            with st.spinner("Thinking..."):
-                response = ask_question(qa, prompt)
-                st.markdown(response.content)
-        message = {"role": "assistant", "content": response.content}
-        st.session_state.messages.append(message)
+# 调用 ollama 原生大模型 API
+def generate_answer(context, question):
+    prompt = f"""
+你是赢时胜估值系统资管托管对账专家，严格基于以下知识库回答，禁止编造内容。
+回答必须包含：1.业务类型 2.差异指标 3.可能原因 4.排查步骤，专业严谨。
 
+知识库：{context}
+用户问题：{question}
+回答：
+"""
+    response = requests.post(
+        f"{OLLAMA_BASE_URL}/api/generate",
+        json={"model": LLM_MODEL, "prompt": prompt, "stream": False},
+        timeout=60
+    )
+    response.raise_for_status()
+    return response.json()["response"]
 
-@st.cache_resource
-def get_retriever(openai_api_key=None):
-    docs = load_txt_files()
-    embeddings = OpenAIEmbeddings(openai_api_key=openai_api_key, model="text-embedding-3-small")
-    return ensemble_retriever_from_docs(docs, embeddings=embeddings)
+# 初始化知识库
+chunks, embeddings = init_knowledge_base()
+if not chunks:
+    st.stop()
 
+# 对话界面
+if "messages" not in st.session_state:
+    st.session_state.messages = [{"role": "assistant", "content": "你好，我是赢时胜估值对账专家，有什么可以帮你？"}]
 
-def get_chain(openai_api_key=None, huggingfacehub_api_token=None):
-    ensemble_retriever = get_retriever(openai_api_key=openai_api_key)
-    chain = create_full_chain(ensemble_retriever,
-                              openai_api_key=openai_api_key,
-                              chat_memory=StreamlitChatMessageHistory(key="langchain_messages"))
-    return chain
+# 显示历史对话
+for msg in st.session_state.messages:
+    with st.chat_message(msg["role"]):
+        st.write(msg["content"])
 
-
-def get_secret_or_input(secret_key, secret_name, info_link=None):
-    if secret_key in st.secrets:
-        st.write("Found %s secret" % secret_key)
-        secret_value = st.secrets[secret_key]
-    else:
-        st.write(f"Please provide your {secret_name}")
-        secret_value = st.text_input(secret_name, key=f"input_{secret_key}", type="password")
-        if secret_value:
-            st.session_state[secret_key] = secret_value
-        if info_link:
-            st.markdown(f"[Get an {secret_name}]({info_link})")
-    return secret_value
-
-
-def run():
-    ready = True
-
-    openai_api_key = st.session_state.get("OPENAI_API_KEY")
-    huggingfacehub_api_token = st.session_state.get("HUGGINGFACEHUB_API_TOKEN")
-
-    with st.sidebar:
-        if not openai_api_key:
-            openai_api_key = get_secret_or_input('OPENAI_API_KEY', "OpenAI API key",
-                                                 info_link="https://platform.openai.com/account/api-keys")
-        if not huggingfacehub_api_token:
-            huggingfacehub_api_token = get_secret_or_input('HUGGINGFACEHUB_API_TOKEN', "HuggingFace Hub API Token",
-                                                           info_link="https://huggingface.co/docs/huggingface_hub/main/en/quick-start#authentication")
-
-    if not openai_api_key:
-        st.warning("Missing OPENAI_API_KEY")
-        ready = False
-    if not huggingfacehub_api_token:
-        st.warning("Missing HUGGINGFACEHUB_API_TOKEN")
-        ready = False
-
-    if ready:
-        chain = get_chain(openai_api_key=openai_api_key, huggingfacehub_api_token=huggingfacehub_api_token)
-        st.subheader("Ask me questions about this week's meal plan")
-        show_ui(chain, "What would you like to know?")
-    else:
-        st.stop()
-
-
-run()
+# 用户提问
+if prompt := st.chat_input("请输入对账相关问题..."):
+    st.session_state.messages.append({"role": "user", "content": prompt})
+    with st.chat_message("user"):
+        st.write(prompt)
+    
+    # 检索 + 生成
+    with st.chat_message("assistant"):
+        with st.spinner("正在分析对账差异..."):
+            # 1. 计算问题的嵌入向量
+            q_emb = get_embedding(prompt)
+            
+            # 2. 计算相似度，检索最相关的 3 个知识块
+            similarities = [cosine_similarity(q_emb, emb) for emb in embeddings]
+            top_indices = sorted(range(len(similarities)), key=lambda i: similarities[i], reverse=True)[:3]
+            context = "\n\n".join([chunks[i] for i in top_indices])
+            
+            # 3. 调用大模型生成回答
+            answer = generate_answer(context, prompt)
+            st.write(answer)
+            st.session_state.messages.append({"role": "assistant", "content": answer})
